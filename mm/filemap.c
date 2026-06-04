@@ -51,6 +51,7 @@
 #include <asm/pgalloc.h>
 #include <asm/tlbflush.h>
 #include "internal.h"
+#include <linux/slab.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/filemap.h>
@@ -224,6 +225,9 @@ void __filemap_remove_folio(struct folio *folio, void *shadow)
 	page_cache_delete(mapping, folio, shadow);
 }
 
+/* Forward declaration — definition is below, after filemap_get_read_batch */
+void drbh_safe_retire_folio(struct folio *folio, int refs);
+
 void filemap_free_folio(struct address_space *mapping, struct folio *folio)
 {
 	void (*free_folio)(struct folio *);
@@ -232,7 +236,7 @@ void filemap_free_folio(struct address_space *mapping, struct folio *folio)
 	if (free_folio)
 		free_folio(folio);
 
-	folio_put_refs(folio, folio_nr_pages(folio));
+	drbh_safe_retire_folio(folio, folio_nr_pages(folio));
 }
 
 /**
@@ -2397,6 +2401,133 @@ retry:
 	rcu_read_unlock();
 }
 
+/* ============================================================
+ * DRBH Epoch-based RCU page cache read — zero-refcount fast path
+ * ============================================================ */
+
+struct drbh_reclaim_node {
+	struct folio *folio;
+	int refs;
+	struct rcu_head rcu;
+};
+
+/* Backpressure tracker to prevent queue overflow during heavy initrd operations */
+static atomic_t drbh_pending_epoch_reclaims = ATOMIC_INIT(0);
+
+/* RCU callback executed only after ALL CPUs exit the active read Epoch */
+static void drbh_physical_reclaim_cb(struct rcu_head *head)
+{
+	struct drbh_reclaim_node *node = container_of(head, struct drbh_reclaim_node, rcu);
+
+	/* Physically release the kernel's reference safely */
+	folio_put_refs(node->folio, node->refs);
+
+	atomic_dec(&drbh_pending_epoch_reclaims);
+	kfree(node);
+}
+
+/*
+ * Guarded eviction throttle — replaces immediate folio_put_refs
+ * with RCU-delayed reclamation to keep folio memory valid
+ * during any concurrent rcu_read_lock() section.
+ */
+void drbh_safe_retire_folio(struct folio *folio, int refs)
+{
+	struct drbh_reclaim_node *node;
+
+	/* Anti-stall: if backlog exceeds 512, block to drain RCU state machine */
+	if (atomic_read(&drbh_pending_epoch_reclaims) > 512) {
+		synchronize_rcu();
+		folio_put_refs(folio, refs);
+		return;
+	}
+
+	node = kmalloc(sizeof(*node), GFP_ATOMIC);
+	if (node) {
+		node->folio = folio;
+		node->refs = refs;
+		atomic_inc(&drbh_pending_epoch_reclaims);
+		call_rcu(&node->rcu, drbh_physical_reclaim_cb);
+	} else {
+		/* Fall back to synchronous reclamation if memory allocation fails */
+		synchronize_rcu();
+		folio_put_refs(folio, refs);
+	}
+}
+
+/*
+ * RCU-based zero-refcount fast path for page cache read.
+ * Returns number of bytes copied on success, -EAGAIN to fall back
+ * to the vanilla refcount path.
+ *
+ * Uses XA_STATE + xas_load (not xa_load) to keep the entire lookup
+ * and copy under a single rcu_read_lock() section — no gap for
+ * a concurrent folio free to slip through.
+ */
+static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
+				  struct iov_iter *iter, loff_t offset, size_t bytes)
+{
+	XA_STATE(xas, &mapping->i_pages, index);
+	struct folio *folio;
+	void *entry;
+	size_t copied;
+
+	/*
+	 * 1. Pre-Check Context: Interrupts cannot process user space page faults safely.
+	 * Immediately default to slow path if triggered inside an interrupt.
+	 */
+	if (in_interrupt() || irqs_disabled())
+		return -EAGAIN;
+
+	/* 2. Enter Native RCU Epoch */
+	rcu_read_lock();
+
+	/* 3. Read the XArray pointer natively and safely without any locks */
+	entry = xas_load(&xas);
+	if (!entry || xa_is_value(entry))
+		goto out_unlock;
+	if (xa_is_sibling(entry))
+		goto out_unlock;
+
+	folio = entry;
+
+	/*
+	 * 4. Triple-Guard Logical Check
+	 * Confirms the folio still belongs to this mapping, offset, and is valid.
+	 */
+	if (unlikely(folio->mapping != mapping || folio->index != index))
+		goto out_unlock;
+
+	if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
+		goto out_unlock;
+
+	/*
+	 * 5. Atomic Copy Operations Only!
+	 * copy_page_to_iter_nofault NEVER sleeps. If the user memory hits a page fault,
+	 * it aborts and returns the partial size copied without delaying RCU.
+	 */
+	copied = copy_page_to_iter_nofault(&folio->page, offset, bytes, iter);
+
+	/* 6. Instantly exit RCU Epoch right after data processing */
+	rcu_read_unlock();
+
+	if (likely(copied == bytes))
+		return bytes; /* Full hit, 0 refcount modifications! */
+
+	/* Partial copy: revert the stream offset tracking and return what we got */
+	if (copied > 0) {
+		iov_iter_revert(iter, copied);
+		return copied;
+	}
+
+	return -EAGAIN;
+
+out_unlock:
+	rcu_read_unlock();
+	return -EAGAIN;
+}
+/* ============================================================ */
+
 static int filemap_read_folio(struct file *file, filler_t filler,
 		struct folio *folio)
 {
@@ -2706,6 +2837,27 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 
 		if (unlikely(iocb->ki_pos >= i_size_read(inode)))
 			break;
+
+		/* --- DRBH RCU fast path: attempt zero-refcount read first --- */
+		{
+			pgoff_t index = iocb->ki_pos >> PAGE_SHIFT;
+			size_t offset = iocb->ki_pos & (PAGE_SIZE - 1);
+			size_t bytes = min_t(size_t, iov_iter_count(iter),
+					     PAGE_SIZE - offset);
+			ssize_t rcu_ret;
+
+			rcu_ret = drbh_try_rcu_read(mapping, index, iter,
+						     offset, bytes);
+			if (rcu_ret > 0) {
+				iocb->ki_pos += rcu_ret;
+				already_read += rcu_ret;
+				last_pos = iocb->ki_pos;
+				if (!iov_iter_count(iter))
+					break;
+				continue;
+			}
+		}
+		/* Fall through to vanilla path if RCU fast path returned -EAGAIN */
 
 		error = filemap_get_pages(iocb, iter->count, &fbatch, false);
 		if (error < 0)
