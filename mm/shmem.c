@@ -936,11 +936,14 @@ static void shmem_delete_from_page_cache(struct folio *folio, void *radswap)
 
 	xa_lock_irq(&mapping->i_pages);
 	error = shmem_replace_entry(mapping, folio->index, folio, radswap);
-	folio->mapping = NULL;
+	/*
+	 * Semantic detach deferred to DRBH RCU callback —
+	 * see page_cache_delete() for rationale.
+	 */
 	mapping->nrpages -= nr;
 	shmem_update_stats(folio, -nr);
 	xa_unlock_irq(&mapping->i_pages);
-	folio_put_refs(folio, nr);
+	drbh_safe_retire_folio(folio, nr);
 	BUG_ON(error);
 }
 

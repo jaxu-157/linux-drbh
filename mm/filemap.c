@@ -142,8 +142,12 @@ static void page_cache_delete(struct address_space *mapping,
 	xas_store(&xas, shadow);
 	xas_init_marks(&xas);
 
-	folio->mapping = NULL;
-	/* Leave page->index set: truncation lookup relies upon it */
+	/*
+	 * Do NOT clear folio->mapping here -- semantic detach is deferred
+	 * to the DRBH RCU callback.  Concurrent rcu_read_lock() readers
+	 * must still see a valid mapping.
+	 * index is preserved for truncation iteration; cleared in RCU cb.
+	 */
 	mapping->nrpages -= nr;
 }
 
@@ -225,7 +229,7 @@ void __filemap_remove_folio(struct folio *folio, void *shadow)
 	page_cache_delete(mapping, folio, shadow);
 }
 
-/* Forward declaration — definition is below, after filemap_get_read_batch */
+/* Forward declaration -- definition is below, after filemap_get_read_batch */
 void drbh_safe_retire_folio(struct folio *folio, int refs);
 
 void filemap_free_folio(struct address_space *mapping, struct folio *folio)
@@ -307,9 +311,10 @@ static void page_cache_delete_batch(struct address_space *mapping,
 
 		WARN_ON_ONCE(!folio_test_locked(folio));
 
-		folio->mapping = NULL;
-		/* Leave folio->index set: truncation lookup relies on it */
-
+		/*
+		 * Semantic detach deferred to DRBH RCU callback --
+		 * see page_cache_delete() for rationale.
+		 */
 		i++;
 		xas_store(&xas, NULL);
 		total_pages += folio_nr_pages(folio);
@@ -841,7 +846,10 @@ void replace_page_cache_folio(struct folio *old, struct folio *new)
 	xas_lock_irq(&xas);
 	xas_store(&xas, new);
 
-	old->mapping = NULL;
+	/*
+	 * Semantic detach deferred to DRBH RCU callback --
+	 * see page_cache_delete() for rationale.
+	 */
 	/* hugetlb pages do not participate in page cache accounting. */
 	if (!folio_test_hugetlb(old))
 		__lruvec_stat_sub_folio(old, NR_FILE_PAGES);
@@ -854,7 +862,7 @@ void replace_page_cache_folio(struct folio *old, struct folio *new)
 	xas_unlock_irq(&xas);
 	if (free_folio)
 		free_folio(old);
-	folio_put(old);
+	drbh_safe_retire_folio(old, 1);
 }
 EXPORT_SYMBOL_GPL(replace_page_cache_folio);
 
@@ -2401,25 +2409,48 @@ retry:
 	rcu_read_unlock();
 }
 
+
+static void filemap_end_dropbehind_read(struct folio *folio);
+
+
 /* ============================================================
- * DRBH Epoch-based RCU page cache read — zero-refcount fast path
+ * DRBH Epoch-based RCU page cache read -- zero-refcount fast path
  * ============================================================ */
 
 struct drbh_reclaim_node {
 	struct folio *folio;
 	int refs;
+	bool detached;
 	struct rcu_head rcu;
 };
 
 /* Backpressure tracker to prevent queue overflow during heavy initrd operations */
 static atomic_t drbh_pending_epoch_reclaims = ATOMIC_INIT(0);
 
-/* RCU callback executed only after ALL CPUs exit the active read Epoch */
+/*
+ * Dual-stage RCU callback:
+ *   Stage 1 (detached==false): logical detach -- clear mapping/index
+ *                              after all readers have exited the RCU epoch,
+ *                              then re-queue for physical free.
+ *   Stage 2 (detached==true):  physical free -- drop refcount and free memory.
+ */
 static void drbh_physical_reclaim_cb(struct rcu_head *head)
 {
 	struct drbh_reclaim_node *node = container_of(head, struct drbh_reclaim_node, rcu);
 
-	/* Physically release the kernel's reference safely */
+	if (!node->detached) {
+		/* Phase 1: semantic detach -- safe now, no RCU readers remain */
+		WRITE_ONCE(node->folio->mapping, NULL);
+		node->folio->index = -1;
+
+		node->detached = true;
+
+		/* Re-queue for Phase 2: physical reclamation */
+		call_rcu(&node->rcu, drbh_physical_reclaim_cb);
+		return;
+	}
+
+	/* Phase 2: physical free -- all readers are gone, mapping already detached */
 	folio_put_refs(node->folio, node->refs);
 
 	atomic_dec(&drbh_pending_epoch_reclaims);
@@ -2427,7 +2458,7 @@ static void drbh_physical_reclaim_cb(struct rcu_head *head)
 }
 
 /*
- * Guarded eviction throttle — replaces immediate folio_put_refs
+ * Guarded eviction throttle -- replaces immediate folio_put_refs
  * with RCU-delayed reclamation to keep folio memory valid
  * during any concurrent rcu_read_lock() section.
  */
@@ -2438,6 +2469,8 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 	/* Anti-stall: if backlog exceeds 512, block to drain RCU state machine */
 	if (atomic_read(&drbh_pending_epoch_reclaims) > 512) {
 		synchronize_rcu();
+		WRITE_ONCE(folio->mapping, NULL);
+		folio->index = -1;
 		folio_put_refs(folio, refs);
 		return;
 	}
@@ -2446,11 +2479,14 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 	if (node) {
 		node->folio = folio;
 		node->refs = refs;
+		node->detached = false;
 		atomic_inc(&drbh_pending_epoch_reclaims);
 		call_rcu(&node->rcu, drbh_physical_reclaim_cb);
 	} else {
 		/* Fall back to synchronous reclamation if memory allocation fails */
 		synchronize_rcu();
+		WRITE_ONCE(folio->mapping, NULL);
+		folio->index = -1;
 		folio_put_refs(folio, refs);
 	}
 }
@@ -2461,70 +2497,72 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
  * to the vanilla refcount path.
  *
  * Uses XA_STATE + xas_load (not xa_load) to keep the entire lookup
- * and copy under a single rcu_read_lock() section — no gap for
+ * and copy under a single rcu_read_lock() section -- no gap for
  * a concurrent folio free to slip through.
  */
 static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
-				  struct iov_iter *iter, loff_t offset, size_t bytes)
+                                 struct iov_iter *iter, loff_t offset, size_t bytes)
 {
-	XA_STATE(xas, &mapping->i_pages, index);
-	struct folio *folio;
-	void *entry;
-	size_t copied;
+    XA_STATE(xas, &mapping->i_pages, index);
+    struct folio *folio;
+    void *entry;
+    size_t copied_total = 0;
 
-	/*
-	 * 1. Pre-Check Context: Interrupts cannot process user space page faults safely.
-	 * Immediately default to slow path if triggered inside an interrupt.
-	 */
-	if (in_interrupt() || irqs_disabled())
-		return -EAGAIN;
+    if (in_interrupt() || irqs_disabled())
+        return -EAGAIN;
 
-	/* 2. Enter Native RCU Epoch */
-	rcu_read_lock();
+    rcu_read_lock();
 
-	/* 3. Read the XArray pointer natively and safely without any locks */
-	entry = xas_load(&xas);
-	if (!entry || xa_is_value(entry))
-		goto out_unlock;
-	if (xa_is_sibling(entry))
-		goto out_unlock;
+    entry = xas_load(&xas);
+    if (!entry || xa_is_value(entry) || xa_is_sibling(entry))
+        goto out_unlock;
 
-	folio = entry;
+    folio = entry;
 
-	/*
-	 * 4. Triple-Guard Logical Check
-	 * Confirms the folio still belongs to this mapping, offset, and is valid.
-	 */
-	if (unlikely(folio->mapping != mapping || folio->index != index))
-		goto out_unlock;
+    if (unlikely(folio->mapping != mapping || folio->index != index))
+        goto out_unlock;
 
-	if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
-		goto out_unlock;
+    if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
+        goto out_unlock;
 
-	/*
-	 * 5. Atomic Copy Operations Only!
-	 * copy_page_to_iter_nofault NEVER sleeps. If the user memory hits a page fault,
-	 * it aborts and returns the partial size copied without delaying RCU.
-	 */
-	copied = copy_page_to_iter_nofault(&folio->page, offset, bytes, iter);
+    /* --- support large folio copy loop --- */
+    {
+        size_t folio_size_bytes = folio_size(folio);
+        size_t page_offset = offset;
+        size_t remaining = bytes;
 
-	/* 6. Instantly exit RCU Epoch right after data processing */
-	rcu_read_unlock();
+        while (remaining > 0 && page_offset < folio_size_bytes) {
+            size_t this_copy = min_t(size_t, PAGE_SIZE - (page_offset & (PAGE_SIZE - 1)), remaining);
+            ssize_t ret;
 
-	if (likely(copied == bytes))
-		return bytes; /* Full hit, 0 refcount modifications! */
+            ret = copy_page_to_iter_nofault(folio_page(folio, page_offset >> PAGE_SHIFT),
+                                            page_offset & (PAGE_SIZE - 1),
+                                            this_copy, iter);
+            if (ret <= 0) {
+                if (copied_total > 0)
+                    break; /* partial copy ok */
+                copied_total = -EAGAIN;
+                goto done;
+            }
 
-	/* Partial copy: revert the stream offset tracking and return what we got */
-	if (copied > 0) {
-		iov_iter_revert(iter, copied);
-		return copied;
-	}
+            copied_total += ret;
+            remaining -= ret;
+            page_offset += ret;
+        }
 
-	return -EAGAIN;
+        /* \u6807\u8bb0\u8bbf\u95ee\uff0cdropbehind */
+        folio_mark_accessed(folio);
+        filemap_end_dropbehind_read(folio);
+    }
+
+done:
+    rcu_read_unlock();
+
+    return copied_total;
 
 out_unlock:
-	rcu_read_unlock();
-	return -EAGAIN;
+    rcu_read_unlock();
+    return -EAGAIN;
 }
 /* ============================================================ */
 
