@@ -1199,7 +1199,8 @@ whole_folios:
 			folio_lock(folio);
 
 			if (!unfalloc || !folio_test_uptodate(folio)) {
-				if (folio_mapping(folio) != mapping) {
+				if (folio_mapping(folio) != mapping ||
+				    xa_load(&mapping->i_pages, indices[i]) != folio) {
 					/* Page was replaced by swap: retry */
 					folio_unlock(folio);
 					index = indices[i];

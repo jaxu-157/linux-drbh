@@ -2550,7 +2550,7 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
             page_offset += ret;
         }
 
-        /* \u6807\u8bb0\u8bbf\u95ee\uff0cdropbehind */
+        /* mark accessed, dropbehind */
         folio_mark_accessed(folio);
         filemap_end_dropbehind_read(folio);
     }
@@ -2882,7 +2882,14 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 			size_t offset = iocb->ki_pos & (PAGE_SIZE - 1);
 			size_t bytes = min_t(size_t, iov_iter_count(iter),
 					     PAGE_SIZE - offset);
+			loff_t isize = i_size_read(inode);
 			ssize_t rcu_ret;
+			
+			if (iocb->ki_pos >= isize)
+				break;
+			bytes = min_t(loff_t, bytes, isize - iocb->ki_pos);
+			if (!bytes)
+				break;
 
 			rcu_ret = drbh_try_rcu_read(mapping, index, iter,
 						     offset, bytes);
