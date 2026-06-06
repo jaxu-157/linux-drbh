@@ -2849,7 +2849,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 	struct folio_batch fbatch;
 	int i, error = 0;
 	bool writably_mapped;
-	loff_t isize, end_offset;
+	loff_t isize = i_size_read(inode), end_offset;
 	loff_t last_pos = ra->prev_pos;
 
 	if (unlikely(iocb->ki_pos < 0))
