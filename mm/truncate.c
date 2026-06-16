@@ -545,6 +545,14 @@ unsigned long mapping_try_invalidate(struct address_space *mapping,
 					(*nr_failed)++;
 			}
 			count += ret;
+				
+				/*
+				 * DRBH defers mapping=NULL past batch release.
+				 * Restore the Linux contract so folio_batch_release()
+				 * never sees a non-NULL mapping on a detached folio.
+				 */
+				if (ret)
+					folio->mapping = NULL;
 		}
 
 		if (xa_has_values)

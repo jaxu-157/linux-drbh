@@ -53,6 +53,8 @@
 #include "internal.h"
 #include <linux/slab.h>
 
+extern const struct address_space_operations def_blk_aops;
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/filemap.h>
 
@@ -143,11 +145,16 @@ static void page_cache_delete(struct address_space *mapping,
 	xas_init_marks(&xas);
 
 	/*
-	 * Do NOT clear folio->mapping here -- semantic detach is deferred
-	 * to the DRBH RCU callback.  Concurrent rcu_read_lock() readers
-	 * must still see a valid mapping.
-	 * index is preserved for truncation iteration; cleared in RCU cb.
+	 * Block-device pages are invalidated synchronously by the
+	 * block layer and must have mapping cleared immediately.
+	 * All other pages defer semantic detach to the DRBH RCU
+	 * callback so that concurrent rcu_read_lock() readers
+	 * still see a valid mapping.
 	 */
+	if (mapping->a_ops == &def_blk_aops) {
+		folio->mapping = NULL;
+		/* Leave page->index set: truncation lookup relies upon it */
+	} /* else: deferred to DRBH RCU callback */
 	mapping->nrpages -= nr;
 }
 
@@ -240,7 +247,19 @@ void filemap_free_folio(struct address_space *mapping, struct folio *folio)
 	if (free_folio)
 		free_folio(folio);
 
-	drbh_safe_retire_folio(folio, folio_nr_pages(folio));
+	/*
+	 * Block-device pages are owned by the block layer, not by
+	 * the page cache.  Their lifecycle may bypass VFS entirely
+	 * (invalidate_bdev, bio completion), so delayed RCU reclaim
+	 * is unsafe.  All other pages go through DRBH.
+	 */
+	if (mapping->a_ops == &def_blk_aops) {
+		pr_err("DRBH: free_folio block page pfn=%lx\n", folio_pfn(folio));
+		WRITE_ONCE(folio->mapping, NULL);
+			/* index preserved — matches Linux original semantics */
+		folio_put_refs(folio, folio_nr_pages(folio));
+	} else
+		drbh_safe_retire_folio(folio, folio_nr_pages(folio));
 }
 
 /**
@@ -312,9 +331,13 @@ static void page_cache_delete_batch(struct address_space *mapping,
 		WARN_ON_ONCE(!folio_test_locked(folio));
 
 		/*
-		 * Semantic detach deferred to DRBH RCU callback --
-		 * see page_cache_delete() for rationale.
+		 * Block-device pages need immediate mapping
+		 * clear; all others defer to DRBH RCU callback.
 		 */
+		if (mapping->a_ops == &def_blk_aops) {
+			folio->mapping = NULL;
+				/* Leave index set: truncation lookup relies upon it */
+		}
 		i++;
 		xas_store(&xas, NULL);
 		total_pages += folio_nr_pages(folio);
@@ -2466,6 +2489,34 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 {
 	struct drbh_reclaim_node *node;
 
+	/*
+	 * Block-device pages must never be delayed: their lifecycle
+	 * is controlled by the block layer, not the page cache.
+	 * A concurrent invalidate_bdev or bio completion may free
+	 * and reuse the page before our RCU callback fires.
+	 */
+	if (folio->mapping && folio->mapping->a_ops == &def_blk_aops) {
+		pr_err("DRBH: retire block page pfn=%lx\n", folio_pfn(folio));
+		WRITE_ONCE(folio->mapping, NULL);
+		/* index preserved — matches Linux original semantics */
+		folio_put_refs(folio, refs);
+		return;
+	}
+
+	/*
+	 * In reclaim context (kswapd / direct reclaim) the caller
+	 * assumes the folio is freed synchronously.  Deferring via
+	 * call_rcu would let the caller reuse the page before our
+	 * callback fires.  Restore the original Linux contract:
+	 * mapping=NULL, then drop the refcount immediately.
+	 */
+	if (unlikely(current->flags & PF_MEMALLOC)) {
+		WRITE_ONCE(folio->mapping, NULL);
+		folio->index = -1;
+		folio_put_refs(folio, refs);
+		return;
+	}
+
 	/* Anti-stall: if backlog exceeds 512, block to drain RCU state machine */
 	if (atomic_read(&drbh_pending_epoch_reclaims) > 512) {
 		synchronize_rcu();
@@ -2525,6 +2576,14 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
     if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
         goto out_unlock;
 
+    /*
+     * Pin the folio for the duration of the copy so that
+     * PF_MEMALLOC reclaim cannot free the physical page
+     * underneath this rcu_read_lock() reader.
+     */
+    if (!folio_try_get(folio))
+        goto out_unlock;
+
     /* --- support large folio copy loop --- */
     {
         size_t folio_size_bytes = folio_size(folio);
@@ -2542,7 +2601,7 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
                 if (copied_total > 0)
                     break; /* partial copy ok */
                 copied_total = -EAGAIN;
-                goto done;
+                goto put_done;
             }
 
             copied_total += ret;
@@ -2550,11 +2609,15 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
             page_offset += ret;
         }
 
-        /* mark accessed, dropbehind */
-        folio_mark_accessed(folio);
-        filemap_end_dropbehind_read(folio);
+        /*
+         * DRBH fast path is a pure read observer — no LRU/reclaim
+         * state mutation without a refcount, or kswapd racing on
+         * the same folio will tear the page state.
+         */
     }
 
+put_done:
+    folio_put(folio);
 done:
     rcu_read_unlock();
 
@@ -2878,6 +2941,12 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 
 		/* --- DRBH RCU fast path: attempt zero-refcount read first --- */
 		{
+				/* Block device pages have different lifecycle -- skip */
+				if (mapping->a_ops == &def_blk_aops) {
+					pr_err_ratelimited("DRBH: skip block read\n");
+					goto drbh_skip;
+				}
+				
 			pgoff_t index = iocb->ki_pos >> PAGE_SHIFT;
 			size_t offset = iocb->ki_pos & (PAGE_SIZE - 1);
 			size_t bytes = min_t(size_t, iov_iter_count(iter),
@@ -2902,6 +2971,7 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
 				continue;
 			}
 		}
+		drbh_skip:
 		/* Fall through to vanilla path if RCU fast path returned -EAGAIN */
 
 		error = filemap_get_pages(iocb, iter->count, &fbatch, false);
