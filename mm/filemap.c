@@ -2505,12 +2505,13 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 
 	/*
 	 * In reclaim context (kswapd / direct reclaim) the caller
-	 * assumes the folio is freed synchronously.  Deferring via
-	 * call_rcu would let the caller reuse the page before our
-	 * callback fires.  Restore the original Linux contract:
+	 * expects synchronous completion.  Wait one RCU grace
+	 * period for any in-flight DRBH readers to exit, then
+	 * detach and free synchronously.
 	 * mapping=NULL, then drop the refcount immediately.
 	 */
 	if (unlikely(current->flags & PF_MEMALLOC)) {
+		synchronize_rcu();
 		WRITE_ONCE(folio->mapping, NULL);
 		folio->index = -1;
 		folio_put_refs(folio, refs);
@@ -2576,14 +2577,6 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
     if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
         goto out_unlock;
 
-    /*
-     * Pin the folio for the duration of the copy so that
-     * PF_MEMALLOC reclaim cannot free the physical page
-     * underneath this rcu_read_lock() reader.
-     */
-    if (!folio_try_get(folio))
-        goto out_unlock;
-
     /* --- support large folio copy loop --- */
     {
         size_t folio_size_bytes = folio_size(folio);
@@ -2601,7 +2594,7 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
                 if (copied_total > 0)
                     break; /* partial copy ok */
                 copied_total = -EAGAIN;
-                goto put_done;
+                goto done;
             }
 
             copied_total += ret;
@@ -2616,8 +2609,6 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
          */
     }
 
-put_done:
-    folio_put(folio);
 done:
     rcu_read_unlock();
 
