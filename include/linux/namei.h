@@ -53,6 +53,11 @@ extern int path_pts(struct path *path);
 
 extern int user_path_at(int, const char __user *, unsigned, struct path *);
 
+/* MRPH: path lookup without dget/dput (pre-open fd required) */
+int path_lookupat_mrph(struct nameidata *nd, unsigned flags, struct path *path);
+int filename_lookup_mrph(int dfd, struct filename *name, unsigned flags,
+			  struct path *path);
+
 struct dentry *lookup_one_qstr_excl(const struct qstr *name,
 				    struct dentry *base,
 				    unsigned int flags);

@@ -861,6 +861,69 @@ out:
 	return false;
 }
 
+/*
+ * try_to_unlazy_mrph -- validate d_seq without dget/mntget.
+ * Dentry protected by pre-open file refcount.
+ */
+static bool try_to_unlazy_mrph(struct nameidata *nd)
+{
+	BUG_ON(!(nd->flags & LOOKUP_RCU));
+	if (nd->depth)
+		return false;
+	if (read_seqcount_retry(&nd->path.dentry->d_seq, nd->seq))
+		return false;
+	if (read_seqcount_retry(&mount_lock.seqcount, nd->m_seq))
+		return false;
+	return true;
+}
+
+/*
+ * complete_walk_mrph -- skip dget, keep RCU.
+ */
+static int complete_walk_mrph(struct nameidata *nd)
+{
+	if (nd->flags & LOOKUP_RCU) {
+		if (!(nd->state & ND_ROOT_PRESET))
+			if (!(nd->flags & LOOKUP_IS_SCOPED))
+				nd->root.mnt = NULL;
+		nd->flags &= ~LOOKUP_CACHED;
+		if (!try_to_unlazy_mrph(nd))
+			return -ECHILD;
+	}
+	return 0;
+}
+
+/*
+ * terminate_walk_mrph -- no dput, no leave_rcu.
+ * Dentry alive via pre-open fd.
+ */
+static void terminate_walk_mrph(struct nameidata *nd)
+{
+	drop_links(nd);
+	if (nd->state & ND_ROOT_GRABBED) {
+		path_put(&nd->root);
+		nd->state &= ~ND_ROOT_GRABBED;
+	}
+	nd->depth = 0;
+	nd->path.mnt = NULL;
+	nd->path.dentry = NULL;
+}
+
+/*
+ * path_lookupat_mrph -- stat lookup without dget/dput.
+			  struct path *path)
+{
+	struct nameidata nd;
+	int retval;
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	set_nameidata(&nd, dfd, name, NULL);
+	retval = path_lookupat_mrph(&nd, flags | LOOKUP_RCU, path);
+	restore_nameidata();
+	return retval;
+}
+
+
 /**
  * try_to_unlazy_next - try to switch to ref-walk mode.
  * @nd: nameidata pathwalk data
@@ -2676,6 +2739,58 @@ static int path_lookupat(struct nameidata *nd, unsigned flags, struct path *path
 	}
 	terminate_walk(nd);
 	return err;
+}
+
+/*
+ * path_lookupat_mrph -- stat lookup without dget/dput.
+ */
+int path_lookupat_mrph(struct nameidata *nd, unsigned flags, struct path *path)
+{
+	const char *s = path_init(nd, flags);
+	int err;
+
+	if (unlikely(flags & LOOKUP_DOWN) && !IS_ERR(s)) {
+		err = handle_lookup_down(nd);
+		if (unlikely(err < 0))
+			s = ERR_PTR(err);
+	}
+
+	while (!(err = link_path_walk(s, nd)) &&
+	       (s = lookup_last(nd)) != NULL)
+		;
+	if (!err && unlikely(nd->flags & LOOKUP_MOUNTPOINT)) {
+		err = handle_lookup_down(nd);
+		nd->state &= ~ND_JUMPED; // no d_weak_revalidate(), please...
+	}
+	if (!err)
+		err = complete_walk_mrph(nd);
+
+	if (!err && nd->flags & LOOKUP_DIRECTORY)
+		if (!d_can_lookup(nd->path.dentry))
+			err = -ENOTDIR;
+	if (!err) {
+		*path = nd->path;
+		nd->path.mnt = NULL;
+		nd->path.dentry = NULL;
+	}
+	terminate_walk_mrph(nd);
+	return err;
+}
+
+
+int filename_lookup_mrph(int dfd, struct filename *name, unsigned flags,
+		  struct path *path)
+{
+	int retval;
+	struct nameidata nd;
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	set_nameidata(&nd, dfd, name, NULL);
+	retval = path_lookupat_mrph(&nd, flags | LOOKUP_RCU, path);
+	if (unlikely(retval == -ECHILD))
+		retval = path_lookupat_mrph(&nd, flags, path);
+	restore_nameidata();
+	return retval;
 }
 
 int filename_lookup(int dfd, struct filename *name, unsigned flags,

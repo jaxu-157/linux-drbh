@@ -278,6 +278,8 @@ int vfs_fstat(int fd, struct kstat *stat)
 	return vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
 }
 
+static int cp_new_stat(struct kstat *stat, struct stat __user *statbuf);
+
 static int statx_lookup_flags(int flags)
 {
 	int lookup_flags = 0;
@@ -357,6 +359,51 @@ retry:
 		goto retry;
 	}
 	return error;
+}
+
+/*
+ * vfs_statx_mrph -- stat() for MRPH benchmark.
+ * Assumes PRE-OPEN fd holds dentry refcount: no dget/dput needed.
+ */
+static int vfs_statx_mrph(int dfd, struct filename *filename, int flags,
+			   struct kstat *stat, u32 request_mask)
+{
+	struct path path;
+	unsigned int lookup_flags = statx_lookup_flags(flags);
+	int error;
+
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
+		      AT_STATX_SYNC_TYPE))
+		return -EINVAL;
+
+retry:
+	error = filename_lookup_mrph(dfd, filename, lookup_flags, &path);
+	if (error)
+		return error;
+	error = vfs_statx_path(&path, flags, stat, request_mask);
+	/* No path_put -- dentry protected by pre-open fd */
+	if (retry_estale(error, lookup_flags)) {
+		lookup_flags |= LOOKUP_REVAL;
+		goto retry;
+	}
+	return error;
+}
+
+SYSCALL_DEFINE2(stat_mrph, const char __user *, pathname,
+		struct stat __user *, statbuf)
+{
+	struct kstat stat;
+	struct filename *filename = getname(pathname);
+	int error;
+
+	if (IS_ERR(filename))
+		return PTR_ERR(filename);
+	error = vfs_statx_mrph(AT_FDCWD, filename, 0, &stat,
+				STATX_BASIC_STATS);
+	putname(filename);
+	if (error)
+		return error;
+	return cp_new_stat(&stat, statbuf);
 }
 
 int vfs_fstatat(int dfd, const char __user *filename,
