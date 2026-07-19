@@ -36,6 +36,7 @@
 #include "mount.h"
 
 #include <asm/runtime-const.h>
+#include <linux/dcache_refcache.h>
 
 /*
  * Usage:
@@ -1208,9 +1209,16 @@ long prune_dcache_sb(struct super_block *sb, struct shrink_control *sc)
 	LIST_HEAD(dispose);
 	long freed;
 
+	/* disable refcache so all new refs go through dget/dput */
+	atomic_set(&dentry_refcache_disabled, 1);
+	synchronize_rcu();
+	dentry_refcache_flush_all();
+
 	freed = list_lru_shrink_walk(&sb->s_dentry_lru, sc,
 				     dentry_lru_isolate, &dispose);
 	shrink_dentry_list(&dispose);
+
+	atomic_set(&dentry_refcache_disabled, 0);
 	return freed;
 }
 
@@ -1244,6 +1252,10 @@ static enum lru_status dentry_lru_isolate_shrink(struct list_head *item,
  */
 void shrink_dcache_sb(struct super_block *sb)
 {
+	atomic_set(&dentry_refcache_disabled, 1);
+	synchronize_rcu();
+	dentry_refcache_flush_all();
+
 	do {
 		LIST_HEAD(dispose);
 
@@ -1251,6 +1263,8 @@ void shrink_dcache_sb(struct super_block *sb)
 			dentry_lru_isolate_shrink, &dispose, 1024);
 		shrink_dentry_list(&dispose);
 	} while (list_lru_count(&sb->s_dentry_lru) > 0);
+
+	atomic_set(&dentry_refcache_disabled, 0);
 }
 EXPORT_SYMBOL(shrink_dcache_sb);
 

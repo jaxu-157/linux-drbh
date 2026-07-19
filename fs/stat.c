@@ -13,6 +13,7 @@
 #include <linux/highuid.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
+#include <linux/dcache_refcache.h>
 #include <linux/security.h>
 #include <linux/cred.h>
 #include <linux/syscalls.h>
@@ -511,6 +512,32 @@ SYSCALL_DEFINE2(newstat, const char __user *, filename,
 	if (error)
 		return error;
 	return cp_new_stat(&stat, statbuf);
+}
+
+SYSCALL_DEFINE2(stat_mrpm, const char __user *, filename,
+		struct stat __user *, statbuf)
+{
+	struct kstat stat;
+	struct filename *name;
+	struct path path;
+	int error;
+
+	name = getname(filename);
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+
+	error = stat_filename_lookup(AT_FDCWD, name, 0, &path, NULL);
+	if (error)
+		goto out;
+
+	error = vfs_statx_path(&path, 0, &stat, STATX_BASIC_STATS);
+	stat_path_put(&path);
+
+	if (!error)
+		error = cp_new_stat(&stat, statbuf);
+out:
+	putname(name);
+	return error;
 }
 
 SYSCALL_DEFINE2(newlstat, const char __user *, filename,

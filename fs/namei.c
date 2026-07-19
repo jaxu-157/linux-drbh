@@ -40,6 +40,7 @@
 #include <linux/bitops.h>
 #include <linux/init_task.h>
 #include <linux/uaccess.h>
+#include <linux/dcache_refcache.h>
 
 #include "internal.h"
 #include "mount.h"
@@ -628,6 +629,12 @@ void path_put(const struct path *path)
 }
 EXPORT_SYMBOL(path_put);
 
+void stat_path_put(const struct path *path)
+{
+	refcache_put(path->dentry);
+	/* no mntput: mnt refcount not tracked in experiment path */
+}
+
 #define EMBEDDED_LEVELS 2
 struct nameidata {
 	struct path	path;
@@ -787,6 +794,16 @@ static inline bool legitimize_path(struct nameidata *nd,
 	return __legitimize_path(path, seq, nd->m_seq);
 }
 
+/* stat_mrpm: like __legitimize_path but uses refcache, no mnt */
+static bool stat___legitimize_path(struct path *path, unsigned seq)
+{
+	if (unlikely(!refcache_tryget(path->dentry))) {
+		path->dentry = NULL;
+		return false;
+	}
+	return !read_seqcount_retry(&path->dentry->d_seq, seq);
+}
+
 static bool legitimize_links(struct nameidata *nd)
 {
 	int i;
@@ -846,6 +863,31 @@ static bool try_to_unlazy(struct nameidata *nd)
 	if (unlikely(!legitimize_links(nd)))
 		goto out1;
 	if (unlikely(!legitimize_path(nd, &nd->path, nd->seq)))
+		goto out;
+	if (unlikely(!legitimize_root(nd)))
+		goto out;
+	leave_rcu(nd);
+	BUG_ON(nd->inode != parent->d_inode);
+	return true;
+
+out1:
+	nd->path.mnt = NULL;
+	nd->path.dentry = NULL;
+out:
+	leave_rcu(nd);
+	return false;
+}
+
+/* stat_mrpm: like try_to_unlazy but uses refcache, no mnt */
+static bool stat_try_to_unlazy(struct nameidata *nd)
+{
+	struct dentry *parent = nd->path.dentry;
+
+	BUG_ON(!(nd->flags & LOOKUP_RCU));
+
+	if (unlikely(!legitimize_links(nd)))
+		goto out1;
+	if (unlikely(!stat___legitimize_path(&nd->path, nd->seq)))
 		goto out;
 	if (unlikely(!legitimize_root(nd)))
 		goto out;
@@ -976,6 +1018,42 @@ static int complete_walk(struct nameidata *nd)
 		 * check, but as discussed elsewhere this is not a concern (the
 		 * resolved file was inside the root at some point).
 		 */
+		if (!path_is_under(&nd->path, &nd->root))
+			return -EXDEV;
+	}
+
+	if (likely(!(nd->state & ND_JUMPED)))
+		return 0;
+
+	if (likely(!(dentry->d_flags & DCACHE_OP_WEAK_REVALIDATE)))
+		return 0;
+
+	status = dentry->d_op->d_weak_revalidate(dentry, nd->flags);
+	if (status > 0)
+		return 0;
+
+	if (!status)
+		status = -ESTALE;
+
+	return status;
+}
+
+/* stat_mrpm: like complete_walk but calls stat_try_to_unlazy */
+static int stat_complete_walk(struct nameidata *nd)
+{
+	struct dentry *dentry = nd->path.dentry;
+	int status;
+
+	if (nd->flags & LOOKUP_RCU) {
+		if (!(nd->state & ND_ROOT_PRESET))
+			if (!(nd->flags & LOOKUP_IS_SCOPED))
+				nd->root.mnt = NULL;
+		nd->flags &= ~LOOKUP_CACHED;
+		if (!stat_try_to_unlazy(nd))
+			return -ECHILD;
+	}
+
+	if (unlikely(nd->flags & LOOKUP_IS_SCOPED)) {
 		if (!path_is_under(&nd->path, &nd->root))
 			return -EXDEV;
 	}
@@ -2678,6 +2756,41 @@ static int path_lookupat(struct nameidata *nd, unsigned flags, struct path *path
 	return err;
 }
 
+/* stat_mrpm: like path_lookupat but calls stat_complete_walk */
+static int stat_path_lookupat(struct nameidata *nd, unsigned flags,
+			      struct path *path)
+{
+	const char *s = path_init(nd, flags);
+	int err;
+
+	if (unlikely(flags & LOOKUP_DOWN) && !IS_ERR(s)) {
+		err = handle_lookup_down(nd);
+		if (unlikely(err < 0))
+			s = ERR_PTR(err);
+	}
+
+	while (!(err = link_path_walk(s, nd)) &&
+	       (s = lookup_last(nd)) != NULL)
+		;
+	if (!err && unlikely(nd->flags & LOOKUP_MOUNTPOINT)) {
+		err = handle_lookup_down(nd);
+		nd->state &= ~ND_JUMPED;
+	}
+	if (!err)
+		err = stat_complete_walk(nd);
+
+	if (!err && nd->flags & LOOKUP_DIRECTORY)
+		if (!d_can_lookup(nd->path.dentry))
+			err = -ENOTDIR;
+	if (!err) {
+		*path = nd->path;
+		nd->path.mnt = NULL;
+		nd->path.dentry = NULL;
+	}
+	terminate_walk(nd);
+	return err;
+}
+
 int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		    struct path *path, struct path *root)
 {
@@ -2691,6 +2804,28 @@ int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		retval = path_lookupat(&nd, flags, path);
 	if (unlikely(retval == -ESTALE))
 		retval = path_lookupat(&nd, flags | LOOKUP_REVAL, path);
+
+	if (likely(!retval))
+		audit_inode(name, path->dentry,
+			    flags & LOOKUP_MOUNTPOINT ? AUDIT_INODE_NOEVAL : 0);
+	restore_nameidata();
+	return retval;
+}
+
+/* stat_mrpm: like filename_lookup but uses stat_path_lookupat */
+int stat_filename_lookup(int dfd, struct filename *name, unsigned int flags,
+			 struct path *path, struct path *root)
+{
+	int retval;
+	struct nameidata nd;
+	if (IS_ERR(name))
+		return PTR_ERR(name);
+	set_nameidata(&nd, dfd, name, root);
+	retval = stat_path_lookupat(&nd, flags | LOOKUP_RCU, path);
+	if (unlikely(retval == -ECHILD))
+		retval = stat_path_lookupat(&nd, flags, path);
+	if (unlikely(retval == -ESTALE))
+		retval = stat_path_lookupat(&nd, flags | LOOKUP_REVAL, path);
 
 	if (likely(!retval))
 		audit_inode(name, path->dentry,

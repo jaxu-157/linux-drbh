@@ -1060,6 +1060,8 @@ asmlinkage long sys_newstat(const char __user *filename,
 				struct stat __user *statbuf);
 asmlinkage long sys_newlstat(const char __user *filename,
 				struct stat __user *statbuf);
+asmlinkage long sys_stat_mrpm(const char __user *filename,
+				struct stat __user *statbuf);
 asmlinkage long sys_fadvise64(int fd, loff_t offset, size_t len, int advice);
 
 /* __ARCH_WANT_SYSCALL_DEPRECATED */
