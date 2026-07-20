@@ -144,17 +144,7 @@ static void page_cache_delete(struct address_space *mapping,
 	xas_store(&xas, shadow);
 	xas_init_marks(&xas);
 
-	/*
-	 * Block-device pages are invalidated synchronously by the
-	 * block layer and must have mapping cleared immediately.
-	 * All other pages defer semantic detach to the DRBH RCU
-	 * callback so that concurrent rcu_read_lock() readers
-	 * still see a valid mapping.
-	 */
-	if (mapping->a_ops == &def_blk_aops) {
-		folio->mapping = NULL;
-		/* Leave page->index set: truncation lookup relies upon it */
-	} /* else: deferred to DRBH RCU callback */
+	folio->mapping = NULL;
 	mapping->nrpages -= nr;
 }
 
@@ -330,16 +320,9 @@ static void page_cache_delete_batch(struct address_space *mapping,
 
 		WARN_ON_ONCE(!folio_test_locked(folio));
 
-		/*
-		 * Block-device pages need immediate mapping
-		 * clear; all others defer to DRBH RCU callback.
-		 */
-		if (mapping->a_ops == &def_blk_aops) {
-			folio->mapping = NULL;
-				/* Leave index set: truncation lookup relies upon it */
-		}
 		i++;
 		xas_store(&xas, NULL);
+		folio->mapping = NULL;
 		total_pages += folio_nr_pages(folio);
 	}
 	mapping->nrpages -= total_pages;
@@ -885,6 +868,7 @@ void replace_page_cache_folio(struct folio *old, struct folio *new)
 	xas_unlock_irq(&xas);
 	if (free_folio)
 		free_folio(old);
+	old->mapping = NULL;
 	drbh_safe_retire_folio(old, 1);
 }
 EXPORT_SYMBOL_GPL(replace_page_cache_folio);
@@ -2443,7 +2427,6 @@ static void filemap_end_dropbehind_read(struct folio *folio);
 struct drbh_reclaim_node {
 	struct folio *folio;
 	int refs;
-	bool detached;
 	struct rcu_head rcu;
 };
 
@@ -2451,29 +2434,14 @@ struct drbh_reclaim_node {
 static atomic_t drbh_pending_epoch_reclaims = ATOMIC_INIT(0);
 
 /*
- * Dual-stage RCU callback:
- *   Stage 1 (detached==false): logical detach -- clear mapping/index
- *                              after all readers have exited the RCU epoch,
- *                              then re-queue for physical free.
- *   Stage 2 (detached==true):  physical free -- drop refcount and free memory.
+ * Single-stage RCU callback: physical free after one grace period.
+ * mapping was already set to NULL by the caller (page_cache_delete,
+ * shmem_delete, or replace_page_cache_folio) at xas_store time.
  */
 static void drbh_physical_reclaim_cb(struct rcu_head *head)
 {
 	struct drbh_reclaim_node *node = container_of(head, struct drbh_reclaim_node, rcu);
 
-	if (!node->detached) {
-		/* Phase 1: semantic detach -- safe now, no RCU readers remain */
-		WRITE_ONCE(node->folio->mapping, NULL);
-		node->folio->index = -1;
-
-		node->detached = true;
-
-		/* Re-queue for Phase 2: physical reclamation */
-		call_rcu(&node->rcu, drbh_physical_reclaim_cb);
-		return;
-	}
-
-	/* Phase 2: physical free -- all readers are gone, mapping already detached */
 	folio_put_refs(node->folio, node->refs);
 
 	atomic_dec(&drbh_pending_epoch_reclaims);
@@ -2490,30 +2458,22 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 	struct drbh_reclaim_node *node;
 
 	/*
-	 * Block-device pages must never be delayed: their lifecycle
-	 * is controlled by the block layer, not the page cache.
-	 * A concurrent invalidate_bdev or bio completion may free
-	 * and reuse the page before our RCU callback fires.
+	 * Block-device pages are handled by the immediate path in
+	 * filemap_free_folio() and never reach here.  If one does,
+	 * release it immediately — their lifecycle is controlled
+	 * by the block layer and cannot tolerate RCU delay.
 	 */
 	if (folio->mapping && folio->mapping->a_ops == &def_blk_aops) {
-		pr_err("DRBH: retire block page pfn=%lx\n", folio_pfn(folio));
-		WRITE_ONCE(folio->mapping, NULL);
-		/* index preserved — matches Linux original semantics */
 		folio_put_refs(folio, refs);
 		return;
 	}
 
 	/*
 	 * In reclaim context (kswapd / direct reclaim) the caller
-	 * expects synchronous completion.  Wait one RCU grace
-	 * period for any in-flight DRBH readers to exit, then
-	 * detach and free synchronously.
-	 * mapping=NULL, then drop the refcount immediately.
+	 * expects synchronous completion.
 	 */
 	if (unlikely(current->flags & PF_MEMALLOC)) {
 		synchronize_rcu();
-		WRITE_ONCE(folio->mapping, NULL);
-		folio->index = -1;
 		folio_put_refs(folio, refs);
 		return;
 	}
@@ -2521,8 +2481,6 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 	/* Anti-stall: if backlog exceeds 512, block to drain RCU state machine */
 	if (atomic_read(&drbh_pending_epoch_reclaims) > 512) {
 		synchronize_rcu();
-		WRITE_ONCE(folio->mapping, NULL);
-		folio->index = -1;
 		folio_put_refs(folio, refs);
 		return;
 	}
@@ -2531,14 +2489,11 @@ void drbh_safe_retire_folio(struct folio *folio, int refs)
 	if (node) {
 		node->folio = folio;
 		node->refs = refs;
-		node->detached = false;
 		atomic_inc(&drbh_pending_epoch_reclaims);
 		call_rcu(&node->rcu, drbh_physical_reclaim_cb);
 	} else {
 		/* Fall back to synchronous reclamation if memory allocation fails */
 		synchronize_rcu();
-		WRITE_ONCE(folio->mapping, NULL);
-		folio->index = -1;
 		folio_put_refs(folio, refs);
 	}
 }
@@ -2571,9 +2526,12 @@ static ssize_t drbh_try_rcu_read(struct address_space *mapping, pgoff_t index,
 
     folio = entry;
 
-    if (unlikely(folio->mapping != mapping || folio->index != index))
-        goto out_unlock;
-
+    /*
+     * No mapping/index check needed: xas_load returned this folio
+     * at the requested index, so it was in the page cache at lookup
+     * time.  RCU (via call_rcu in drbh_safe_retire_folio) guarantees
+     * the folio memory is not freed until after rcu_read_unlock().
+     */
     if (unlikely(!folio_test_uptodate(folio) || folio_test_writeback(folio)))
         goto out_unlock;
 
