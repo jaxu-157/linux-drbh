@@ -5337,7 +5337,7 @@ static struct file_system_type shmem_fs_type = {
 	.parameters	= shmem_fs_parameters,
 #endif
 	.kill_sb	= kill_litter_super,
-	.fs_flags	= FS_USERNS_MOUNT | FS_ALLOW_IDMAP | FS_MGTIME,
+	.fs_flags	= FS_USERNS_MOUNT | FS_ALLOW_IDMAP | FS_MGTIME | FS_RCU_GETATTR_SAFE,
 };
 
 #if defined(CONFIG_SYSFS) && defined(CONFIG_TMPFS)

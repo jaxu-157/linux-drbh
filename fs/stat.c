@@ -346,12 +346,40 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
 		      AT_STATX_SYNC_TYPE))
 		return -EINVAL;
 
+	/*
+	 * Enable RCU-extended getattr for stat() on RCU-safe filesystems.
+	 * When set, complete_walk() skips try_to_unlazy() for safe FS,
+	 * keeping RCU active through vfs_getattr().  The rcu_read_unlock()
+	 * replaces path_put() below.
+	 */
+	lookup_flags |= LOOKUP_RCU_GETATTR;
+
 retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
-	if (error)
+	if (error) {
+		/*
+		 * Filename_lookup may have kept RCU alive for a safe FS
+		 * path even on error (e.g., ESTALE with retry).
+		 * vfs_statx is a syscall entry -- rcu_read_lock_held()
+		 * being true here means our own extended RCU needs release.
+		 */
+		if (rcu_read_lock_held())
+			rcu_read_unlock();
 		return error;
+	}
+
 	error = vfs_statx_path(&path, flags, stat, request_mask);
-	path_put(&path);
+
+	/*
+	 * For RCU-safe FS path: no refcounts were taken (no dget/mntget),
+	 * just release the RCU read-side critical section.
+	 * For normal path: release refcounts via path_put().
+	 */
+	if (rcu_read_lock_held())
+		rcu_read_unlock();
+	else
+		path_put(&path);
+
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
 		goto retry;

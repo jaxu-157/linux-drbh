@@ -657,6 +657,7 @@ struct nameidata {
 #define ND_ROOT_PRESET 1
 #define ND_ROOT_GRABBED 2
 #define ND_JUMPED 4
+#define ND_RCU_GETATTR 8	/* stat on RCU-safe FS: keep RCU through getattr */
 
 static void __set_nameidata(struct nameidata *p, int dfd, struct filename *name)
 {
@@ -747,7 +748,13 @@ static void leave_rcu(struct nameidata *nd)
 static void terminate_walk(struct nameidata *nd)
 {
 	drop_links(nd);
-	if (!(nd->flags & LOOKUP_RCU)) {
+	if (nd->state & ND_RCU_GETATTR) {
+		/*
+		 * stat() on RCU-safe FS: keep RCU until after getattr.
+		 * Caller (vfs_statx) calls rcu_read_unlock() directly.
+		 */
+		nd->flags &= ~LOOKUP_RCU;
+	} else if (!(nd->flags & LOOKUP_RCU)) {
 		int i;
 		path_put(&nd->path);
 		for (i = 0; i < nd->depth; i++)
@@ -941,22 +948,42 @@ static inline int d_revalidate(struct inode *dir, const struct qstr *name,
  * success, -error on failure.  In case of failure caller does not
  * need to drop nd->path.
  */
+
+static bool fs_supports_rcu_getattr(struct nameidata *nd)
+{
+	struct inode *inode = nd->path.dentry->d_inode;
+
+	if (!inode || !inode->i_sb || !inode->i_sb->s_type)
+		return false;
+	return inode->i_sb->s_type->fs_flags & FS_RCU_GETATTR_SAFE;
+}
+
 static int complete_walk(struct nameidata *nd)
 {
 	struct dentry *dentry = nd->path.dentry;
 	int status;
 
 	if (nd->flags & LOOKUP_RCU) {
-		/*
-		 * We don't want to zero nd->root for scoped-lookups or
-		 * externally-managed nd->root.
-		 */
-		if (!(nd->state & ND_ROOT_PRESET))
-			if (!(nd->flags & LOOKUP_IS_SCOPED))
-				nd->root.mnt = NULL;
-		nd->flags &= ~LOOKUP_CACHED;
-		if (!try_to_unlazy(nd))
-			return -ECHILD;
+		if ((nd->flags & LOOKUP_RCU_GETATTR) &&
+		    fs_supports_rcu_getattr(nd)) {
+			/*
+			 * stat() on RCU-safe filesystem:
+			 * keep RCU until vfs_getattr() completes.
+			 * Caller (vfs_statx) will rcu_read_unlock().
+			 */
+			nd->state |= ND_RCU_GETATTR;
+		} else {
+			/*
+			 * We don't want to zero nd->root for scoped-lookups or
+			 * externally-managed nd->root.
+			 */
+			if (!(nd->state & ND_ROOT_PRESET))
+				if (!(nd->flags & LOOKUP_IS_SCOPED))
+					nd->root.mnt = NULL;
+			nd->flags &= ~LOOKUP_CACHED;
+			if (!try_to_unlazy(nd))
+				return -ECHILD;
+		}
 	}
 
 	if (unlikely(nd->flags & LOOKUP_IS_SCOPED)) {
