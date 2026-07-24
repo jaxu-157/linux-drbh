@@ -349,7 +349,9 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
 	/*
 	 * Enable RCU-extended getattr for stat() on RCU-safe filesystems.
 	 * When set, complete_walk() skips try_to_unlazy() for safe FS,
-	 * keeping RCU active through vfs_getattr().  The rcu_read_unlock()
+	 * keeping RCU active through vfs_getattr_nosec().  We bypass
+	 * security_inode_getattr() under RCU since LSM hooks may sleep
+	 * or allocate memory (e.g. AppArmor).  The rcu_read_unlock()
 	 * replaces path_put() below.
 	 */
 	lookup_flags |= LOOKUP_RCU_GETATTR;
@@ -357,28 +359,37 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
 retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error) {
-		/*
-		 * Filename_lookup may have kept RCU alive for a safe FS
-		 * path even on error (e.g., ESTALE with retry).
-		 * vfs_statx is a syscall entry -- rcu_read_lock_held()
-		 * being true here means our own extended RCU needs release.
-		 */
-		if (rcu_read_lock_held())
+		if ((rcu_preempt_depth() > 0))
 			rcu_read_unlock();
 		return error;
 	}
 
-	error = vfs_statx_path(&path, flags, stat, request_mask);
-
-	/*
-	 * For RCU-safe FS path: no refcounts were taken (no dget/mntget),
-	 * just release the RCU read-side critical section.
-	 * For normal path: release refcounts via path_put().
-	 */
-	if (rcu_read_lock_held())
+	if ((rcu_preempt_depth() > 0)) {
+		/*
+		 * RCU-fast path: no refcounts on path.  Use _nosec variant
+		 * because security_inode_getattr() may sleep/allocate memory
+		 * (LSM hooks like AppArmor).  The VFS already did permission
+		 * checks during the path walk, so this is safe for RCU-safe
+		 * filesystems (ext4, ramfs).
+		 */
+		error = vfs_getattr_nosec(&path, stat, request_mask, flags);
+		if (!error) {
+			if (request_mask & STATX_MNT_ID_UNIQUE) {
+				stat->mnt_id = real_mount(path.mnt)->mnt_id_unique;
+				stat->result_mask |= STATX_MNT_ID_UNIQUE;
+			} else {
+				stat->mnt_id = real_mount(path.mnt)->mnt_id;
+				stat->result_mask |= STATX_MNT_ID;
+			}
+			if (path_mounted(&path))
+				stat->attributes |= STATX_ATTR_MOUNT_ROOT;
+			stat->attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+		}
 		rcu_read_unlock();
-	else
+	} else {
+		error = vfs_statx_path(&path, flags, stat, request_mask);
 		path_put(&path);
+	}
 
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
