@@ -199,6 +199,19 @@ static int apparmor_capable(const struct cred *cred, struct user_namespace *ns,
 	struct aa_label *label;
 	int error = 0;
 
+	/*
+	 * Fast path: the unconfined label is permanent (tied to namespace
+	 * lifetime) and never goes stale.  Skip the atomic refcount pair
+	 * for the common case where no AppArmor profile is applied.
+	 * The raw cred label pointer is valid while @cred is alive (the
+	 * caller holds a reference), and the unconfined label itself is
+	 * immortal — no RCU or kref needed for the flags check.
+	 */
+	label = aa_cred_raw_label(cred);
+	if (unconfined(label))
+		return 0;
+
+	/* Confined label: must follow proxy chain and take refcount. */
 	label = aa_get_newest_cred_label(cred);
 	if (!unconfined(label))
 		error = aa_capable(cred, label, cap, opts);
