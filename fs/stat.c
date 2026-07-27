@@ -365,14 +365,26 @@ retry:
 	}
 
 	if ((rcu_preempt_depth() > 0)) {
+		unsigned seq;
+
 		/*
 		 * RCU-fast path: no refcounts on path.  Use _nosec variant
 		 * because security_inode_getattr() may sleep/allocate memory
 		 * (LSM hooks like AppArmor).  The VFS already did permission
 		 * checks during the path walk, so this is safe for RCU-safe
 		 * filesystems (ext4, ramfs).
+		 *
+		 * Use d_seq to detect concurrent rename/unlink during
+		 * getattr.  If the dentry changed, return -ECHILD so we
+		 * retry with ref-walk (without LOOKUP_RCU_GETATTR).
 		 */
+		seq = read_seqcount_begin(&path.dentry->d_seq);
+
 		error = vfs_getattr_nosec(&path, stat, request_mask, flags);
+
+		if (!error && read_seqcount_retry(&path.dentry->d_seq, seq))
+			error = -ECHILD;
+
 		if (!error) {
 			if (request_mask & STATX_MNT_ID_UNIQUE) {
 				stat->mnt_id = real_mount(path.mnt)->mnt_id_unique;
@@ -386,6 +398,12 @@ retry:
 			stat->attributes_mask |= STATX_ATTR_MOUNT_ROOT;
 		}
 		rcu_read_unlock();
+
+		if (error == -ECHILD) {
+			/* Retry in ref-walk (no LOOKUP_RCU_GETATTR). */
+			lookup_flags &= ~LOOKUP_RCU_GETATTR;
+			goto retry;
+		}
 	} else {
 		error = vfs_statx_path(&path, flags, stat, request_mask);
 		path_put(&path);
